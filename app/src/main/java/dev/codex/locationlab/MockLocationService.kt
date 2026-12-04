@@ -103,12 +103,25 @@ class MockLocationService : Service() {
         }
         preserveError = false
 
+        // startForegroundService() obliges this service to call startForeground() within a few
+        // seconds or Android kills the process, so satisfy that before anything that can fail or
+        // return early.
+        createNotificationChannel()
+        val promoted = runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+        if (promoted.isFailure) {
+            preserveError = true
+            val failure = promoted.exceptionOrNull()
+            state(STATE_ERROR, "Android refused the foreground service: ${failure?.message ?: failure?.javaClass?.simpleName}", 0L)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val lat = intent.getDoubleExtra(EXTRA_LATITUDE, Double.NaN)
         val lon = intent.getDoubleExtra(EXTRA_LONGITUDE, Double.NaN)
         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
             preserveError = true
             state(STATE_ERROR, "Invalid coordinates.", 0L)
-            stopSelf()
+            stopSession()
             return START_NOT_STICKY
         }
 
@@ -122,8 +135,7 @@ class MockLocationService : Service() {
         point = GeoPoint(lat, lon)
         accuracyMeters = intent.getFloatExtra(EXTRA_ACCURACY, 5f).coerceIn(1f, 1000f)
         simulator = buildSimulator(intent)
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        refreshNotification()
         controller = MockLocationController(this, getSystemService(Context.LOCATION_SERVICE) as LocationManager) { verifiedPoint, verifiedProviders ->
             handler.removeCallbacks(firstFixTimeout)
             state(
