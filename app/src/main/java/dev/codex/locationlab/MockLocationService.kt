@@ -32,6 +32,7 @@ class MockLocationService : Service() {
     private var paused = false
     private var preserveError = false
     private var ticks = 0
+    private var reportedGmsState = ""
 
     private val firstFixTimeout = Runnable {
         if (readState() != STATE_ACTIVE) {
@@ -66,6 +67,13 @@ class MockLocationService : Service() {
                     if (!fix.arrived) simulatedSeconds += UPDATE_INTERVAL_MS / 1_000.0
                 }
                 if (simulator != null) publishProgress()
+                // Play Services accepts or refuses mock mode asynchronously, so surface the answer
+                // as soon as it changes: a refusal is why Google Maps would keep the real location.
+                val gmsState = controller?.gmsState.orEmpty()
+                if (gmsState != reportedGmsState) {
+                    reportedGmsState = gmsState
+                    publishGms()
+                }
                 if (ticks++ % NOTIFICATION_REFRESH_TICKS == 0) refreshNotification()
                 handler.postDelayed(this, UPDATE_INTERVAL_MS)
             } catch (failure: Exception) {
@@ -257,6 +265,13 @@ class MockLocationService : Service() {
             .apply()
     }
 
+    private fun publishGms() {
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_GMS_STATE, controller?.gmsState ?: GmsMockLocation.STATE_IDLE)
+            .putString(KEY_GMS_ERROR, controller?.gmsError)
+            .apply()
+    }
+
     private fun readState(): String =
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_STATE, STATE_STOPPED) ?: STATE_STOPPED
 
@@ -275,6 +290,8 @@ class MockLocationService : Service() {
             .putFloat(KEY_BEARING, fix?.bearingDegrees ?: 0f)
             .putString(KEY_CURRENT_LAT, target?.latitude?.toString())
             .putString(KEY_CURRENT_LON, target?.longitude?.toString())
+            .putString(KEY_GMS_STATE, controller?.gmsState ?: GmsMockLocation.STATE_IDLE)
+            .putString(KEY_GMS_ERROR, controller?.gmsError)
             .apply()
     }
 
@@ -300,6 +317,8 @@ class MockLocationService : Service() {
         const val KEY_BEARING = "bearing"
         const val KEY_CURRENT_LAT = "current_lat"
         const val KEY_CURRENT_LON = "current_lon"
+        const val KEY_GMS_STATE = "gms_state"
+        const val KEY_GMS_ERROR = "gms_error"
         const val STATE_ACTIVE = "active"
         const val STATE_STARTING = "starting"
         const val STATE_PAUSED = "paused"

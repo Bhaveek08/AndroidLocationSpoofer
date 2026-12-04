@@ -31,6 +31,15 @@ class MockLocationController(
         if (Build.VERSION.SDK_INT >= 31) add(LocationManager.FUSED_PROVIDER)
     }
 
+    /** Play Services' fused client, which platform test providers do not reach. */
+    private val gms = GmsMockLocation(context)
+
+    val gmsState: String get() = gms.state
+    val gmsError: String? get() = gms.lastError
+    val gmsAvailable: Boolean get() = gms.playServicesAvailable
+
+    fun readBackFusedFix(onResult: (android.location.Location?) -> Unit) = gms.readBack(onResult)
+
     /** Providers Android actually accepted; a device may refuse one without failing the session. */
     private val activeProviders = mutableListOf<String>()
     private val listeners = mutableMapOf<String, LocationListener>()
@@ -70,6 +79,9 @@ class MockLocationController(
         providers.forEach { provider ->
             manager.setTestProviderLocation(provider, buildFix(provider, point, accuracyMeters, bearingDegrees, speedMetersPerSecond, altitudeMeters, injectionTime, elapsed))
         }
+        // Platform providers do not reach Play Services' fused client, which is what Google Maps
+        // and most apps actually read, so the same fix is pushed there as well.
+        gms.push(buildFix(LocationManager.GPS_PROVIDER, point, accuracyMeters, bearingDegrees, speedMetersPerSecond, altitudeMeters, injectionTime, elapsed))
     }
 
     /**
@@ -101,6 +113,9 @@ class MockLocationController(
     }
 
     fun stop() {
+        // Always release Play Services mock mode, even if the platform providers were never
+        // registered: leaving it on pins every app on the device to the last mock fix.
+        gms.release()
         if (!registered) return
         listeners.values.forEach { listener ->
             try {
@@ -134,6 +149,7 @@ class MockLocationController(
     private fun registerProviders() {
         // Mark ownership before creating providers so a partial setup can be cleaned up on failure.
         registered = true
+        gms.engage()
         val accepted = mutableListOf<String>()
         var firstFailure: Exception? = null
         requestedProviders.forEach { provider ->

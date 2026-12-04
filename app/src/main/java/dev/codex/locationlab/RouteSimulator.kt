@@ -40,7 +40,10 @@ class RouteSimulator(points: List<GeoPoint>, speedMetersPerSecond: Double) {
     }
 
     fun fixAt(elapsedSeconds: Double): SimulatedFix {
-        val travelled = (elapsedSeconds.coerceAtLeast(0.0) * speed).coerceIn(0.0, totalMeters)
+        // A non-finite clock would propagate NaN into the coordinate and put the fix nowhere, so
+        // treat it as the start of the route.
+        val seconds = if (elapsedSeconds.isFinite()) elapsedSeconds.coerceAtLeast(0.0) else 0.0
+        val travelled = (seconds * speed).coerceIn(0.0, totalMeters)
         val arrived = travelled >= totalMeters
         // ponytail: linear scan; routes are a few thousand points at most. Binary search if that changes.
         var upper = 1

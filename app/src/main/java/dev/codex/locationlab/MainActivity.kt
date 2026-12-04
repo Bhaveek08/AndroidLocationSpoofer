@@ -175,6 +175,7 @@ class MainActivity : Activity() {
     private var realLocationAccuracyMeters: Float? = null
     private var currentLocationListener: LocationListener? = null
     private val currentLocationCancellations = mutableListOf<android.os.CancellationSignal>()
+    private var fusedCancellation: com.google.android.gms.tasks.CancellationTokenSource? = null
     private var locationRequestGeneration = 0
     private var locationLookupActive = false
     private var hasFreshRealFix = false
@@ -225,6 +226,11 @@ class MainActivity : Activity() {
         mapView = MapView(this)
         mapView.onCreate(savedInstanceState)
         realLocation = loadLastRealLocation()
+        // A crash or a force-stop can leave Play Services mock mode engaged, which would pin every
+        // app on the device to the last mock fix. Clear it whenever no session is meant to be running.
+        val sessionState = getSharedPreferences(MockLocationService.PREFS, Context.MODE_PRIVATE)
+            .getString(MockLocationService.KEY_STATE, MockLocationService.STATE_STOPPED)
+        if (sessionState !in RUNNING_STATES) GmsMockLocation(this).release()
         setContentView(buildUi())
         refreshStatus()
         locateCurrentLocation()
@@ -717,6 +723,7 @@ class MainActivity : Activity() {
 
     private fun showMoreOptions() {
         val options = buildList<Pair<String, () -> Unit>> {
+            add("Spoof diagnostics" to ::showSpoofDiagnostics)
             currentRoute?.let { route -> add("Travel the planned route" to { offerDriveRoute(route) }) }
             add("Save selected point as Home" to ::saveHome)
             add("Save selected place" to ::addFavorite)
@@ -742,6 +749,84 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("More options")
             .setItems(options.map { it.first }.toTypedArray()) { _, which -> options[which].second() }
             .show()
+    }
+
+    /**
+     * Answers the only question that matters when a spoof appears to do nothing: which link in the
+     * chain is broken. The last check reads back the fix Play Services would hand Google Maps right
+     * now, so it tests the real path rather than GeoShift's own bookkeeping.
+     */
+    private fun showSpoofDiagnostics() {
+        val prefs = getSharedPreferences(MockLocationService.PREFS, Context.MODE_PRIVATE)
+        val sessionState = prefs.getString(MockLocationService.KEY_STATE, MockLocationService.STATE_STOPPED)
+        val gmsState = prefs.getString(MockLocationService.KEY_GMS_STATE, GmsMockLocation.STATE_IDLE)
+            ?: GmsMockLocation.STATE_IDLE
+        val gmsError = prefs.getString(MockLocationService.KEY_GMS_ERROR, null)
+        val manager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val locationOn = runCatching {
+            if (Build.VERSION.SDK_INT >= 28) manager.isLocationEnabled
+            else manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        }.getOrDefault(false)
+        val precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val playServices = GmsMockLocation(this).playServicesAvailable
+        val running = sessionState in RUNNING_STATES
+
+        val report = StringBuilder()
+        fun line(ok: Boolean?, label: String, detail: String) {
+            report.append(when (ok) { true -> "PASS  "; false -> "FAIL  "; null -> "....  " })
+                .append(label).append("\n      ").append(detail).append("\n\n")
+        }
+        line(precise, "Precise location permission", if (precise) "Granted." else "Allow precise location in GeoShift's app permissions.")
+        line(locationOn, "Android Location", if (locationOn) "On." else "Turn Location on in Android settings.")
+        line(isSelectedMockApp(), "GeoShift is the mock location app",
+            if (isSelectedMockApp()) "Selected in Developer options."
+            else "Developer options, Select mock location app, choose GeoShift. Nothing works without this.")
+        line(playServices, "Google Play Services",
+            if (playServices) "Available, so Google Maps can be moved."
+            else "Not on this device. Only apps reading Android's own providers can be moved.")
+        line(running, "Mock session", if (running) "Running ($sessionState)." else "Not started. Tap Start spoofing.")
+        line(
+            when (gmsState) { GmsMockLocation.STATE_ENGAGED -> true; GmsMockLocation.STATE_IDLE -> null; else -> false },
+            "Play Services mock mode",
+            GmsMockLocation.describe(gmsState, gmsError)
+        )
+        line(null, "Fix Play Services would serve", "Checking…")
+        report.append("If every check passes and an app still shows your real area, turn off Google Location Accuracy and Wi-Fi/Bluetooth scanning in Android Location settings, then force stop that app so it drops its cached fix.")
+
+        val body = TextView(this).apply {
+            text = report.toString()
+            textSize = 12f
+            setTextColor(UiPalette.ink)
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            typeface = android.graphics.Typeface.MONOSPACE
+            tag = "diagnostics-body"
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Spoof diagnostics")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setNeutralButton("Location settings") { _, _ -> openLocationSettings() }
+            .setNegativeButton("Developer options") { _, _ -> openDeveloperOptions() }
+            .setPositiveButton("Done", null)
+            .show()
+
+        val target = selectedSpoofPoint()
+        GmsMockLocation(this).readBack { location ->
+            if (isFinishing || !dialog.isShowing) return@readBack
+            @Suppress("DEPRECATION")
+            val isMock = location != null &&
+                if (Build.VERSION.SDK_INT >= 31) location.isMock else location.isFromMockProvider
+            val matches = location != null && target != null &&
+                RouteSimulator.metersBetween(GeoPoint(location.latitude, location.longitude), target) < 150.0
+            val verdict = when {
+                location == null -> "FAIL" to "Play Services returned no fix at all. Open Google Maps once, then check again."
+                isMock && matches -> "PASS" to "Mock fix at ${formatCoordinate(location.latitude)}, ${formatCoordinate(location.longitude)}. Google Maps sees this."
+                isMock -> "PASS" to "Mock fix at ${formatCoordinate(location.latitude)}, ${formatCoordinate(location.longitude)}, which is not your selected point. It may still be catching up."
+                else -> "FAIL" to "Play Services is serving a real fix, so apps still see where you are."
+            }
+            body.text = body.text.toString()
+                .replace("....  Fix Play Services would serve\n      Checking…", "${verdict.first}  Fix Play Services would serve\n      ${verdict.second}")
+        }
     }
 
     private fun showPrivacyCheckup() {
@@ -1170,12 +1255,18 @@ class MainActivity : Activity() {
             return
         }
         val manager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val enabledProviders = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
-            .filter { provider -> try { manager.isProviderEnabled(provider) } catch (_: Exception) { false } }
-        if (enabledProviders.isEmpty()) {
+        val locationEnabled = runCatching {
+            if (Build.VERSION.SDK_INT >= 28) manager.isLocationEnabled
+            else manager.isProviderEnabled(LocationManager.GPS_PROVIDER) || manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }.getOrDefault(true)
+        if (!locationEnabled) {
             showStatus("Turn on Location", "Enable Android Location services, then tap the blue map button again.", chip = "LOCATION NEEDED")
             return
         }
+        // Several devices no longer expose a `network` provider at all. An empty list is not a
+        // failure: Play Services below can still return a fix from Wi-Fi or cell.
+        val enabledProviders = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            .filter { provider -> runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false) }
         if (realLocation == null) {
             val canReadLocation = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
                 checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1218,6 +1309,13 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            // Play Services uses Wi-Fi and cell as well as GPS, so it succeeds indoors where the
+            // platform providers routinely return nothing at all.
+            fusedCancellation = requestFusedRealLocation(this) { location ->
+                if (requestId == locationRequestGeneration && location != null && !isFinishing) {
+                    acceptRealLocation(location)
+                }
+            }
             handler.removeCallbacks(currentLocationTimeout)
             handler.postDelayed(currentLocationTimeout, CURRENT_LOCATION_TIMEOUT_MS)
         } catch (failure: SecurityException) {
@@ -1235,6 +1333,8 @@ class MainActivity : Activity() {
         locationRequestGeneration++
         currentLocationCancellations.forEach { cancellation -> runCatching { cancellation.cancel() } }
         currentLocationCancellations.clear()
+        runCatching { fusedCancellation?.cancel() }
+        fusedCancellation = null
         currentLocationListener?.let { listener ->
             try {
                 (getSystemService(Context.LOCATION_SERVICE) as LocationManager).removeUpdates(listener)
@@ -2019,6 +2119,23 @@ class MainActivity : Activity() {
                 )
                 statusDetailView.text = "$mockDetail\n${realLocationSnapshotDetail()}"
                 statusView.setTextColor(UiPalette.primaryDeep)
+
+                // Platform providers alone do not move Google Maps. If Play Services refused mock
+                // mode the session looks healthy while the apps that matter still show the real
+                // location, so say so where it cannot be missed.
+                val gmsState = prefs.getString(MockLocationService.KEY_GMS_STATE, GmsMockLocation.STATE_IDLE)
+                    ?: GmsMockLocation.STATE_IDLE
+                if (gmsState != GmsMockLocation.STATE_ENGAGED && gmsState != GmsMockLocation.STATE_UNAVAILABLE) {
+                    val gmsError = prefs.getString(MockLocationService.KEY_GMS_ERROR, null)
+                    statusView.text = "Google apps may not follow"
+                    statusView.setTextColor(UiPalette.warning)
+                    statusDetailView.text =
+                        "Play Services mock mode ${GmsMockLocation.describe(gmsState, gmsError)}. Open More, Spoof diagnostics."
+                    if (::mapStatusChip.isInitialized && !driving) {
+                        mapStatusChip.text = "MOCK · MAPS MAY NOT FOLLOW"
+                        mapStatusChip.setTextColor(UiPalette.warning)
+                    }
+                }
             }
             MockLocationService.STATE_PAUSED -> {
                 setSpoofButton("starting")

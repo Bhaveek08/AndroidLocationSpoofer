@@ -17,6 +17,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -424,6 +426,210 @@ class MockLocationRoundTripTest {
             SystemClock.sleep(200L)
         }
         error("Android never returned a mock GPS fix for the simulated drive.")
+    }
+
+    @Test
+    fun playServicesServesTheMockFixToTheClientGoogleMapsReads() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        val probe = GmsMockLocation(context)
+        assumeTrue("This device image has no Google Play Services.", probe.playServicesAvailable)
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val target = GeoPoint(48.8584, 2.2945)
+        val controller = MockLocationController(context, manager)
+        try {
+            // Mock mode is granted asynchronously, so keep injecting until Play Services answers.
+            val engageDeadline = SystemClock.elapsedRealtime() + 20_000L
+            while (SystemClock.elapsedRealtime() < engageDeadline &&
+                controller.gmsState != GmsMockLocation.STATE_ENGAGED
+            ) {
+                controller.inject(target, 5f)
+                SystemClock.sleep(500L)
+            }
+            assertEquals(
+                "Play Services must accept mock mode, otherwise Google Maps keeps the real location. Error: ${controller.gmsError}",
+                GmsMockLocation.STATE_ENGAGED,
+                controller.gmsState
+            )
+
+            // The decisive check: what Play Services would hand Google Maps right now.
+            val readDeadline = SystemClock.elapsedRealtime() + 20_000L
+            var served: android.location.Location? = null
+            while (SystemClock.elapsedRealtime() < readDeadline) {
+                controller.inject(target, 5f)
+                val latch = CountDownLatch(1)
+                var candidate: android.location.Location? = null
+                controller.readBackFusedFix { candidate = it; latch.countDown() }
+                latch.await(5, TimeUnit.SECONDS)
+                val fix = candidate
+                if (fix != null && RouteSimulator.metersBetween(GeoPoint(fix.latitude, fix.longitude), target) < 150.0) {
+                    served = fix
+                    break
+                }
+                SystemClock.sleep(500L)
+            }
+            val delivered = served ?: error("Play Services never served the mock fix that apps read.")
+            @Suppress("DEPRECATION")
+            val isMock = if (Build.VERSION.SDK_INT >= 31) delivered.isMock else delivered.isFromMockProvider
+            assertTrue("The fix Play Services serves should be flagged as mock.", isMock)
+            assertEquals(target.latitude, delivered.latitude, 0.001)
+            assertEquals(target.longitude, delivered.longitude, 0.001)
+        } finally {
+            controller.stop()
+        }
+    }
+
+    @Test
+    fun stoppingReleasesPlayServicesMockModeSoOtherAppsAreNotPinned() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        assumeTrue("This device image has no Google Play Services.", GmsMockLocation(context).playServicesAvailable)
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val controller = MockLocationController(context, manager)
+        val engageDeadline = SystemClock.elapsedRealtime() + 20_000L
+        while (SystemClock.elapsedRealtime() < engageDeadline && controller.gmsState != GmsMockLocation.STATE_ENGAGED) {
+            controller.inject(GeoPoint(1.0, 1.0), 5f)
+            SystemClock.sleep(500L)
+        }
+        assumeTrue("Play Services never engaged, so there is nothing to release.", controller.gmsState == GmsMockLocation.STATE_ENGAGED)
+        controller.stop()
+        assertEquals(
+            "Leaving mock mode on would pin every app on the device to the last mock fix.",
+            GmsMockLocation.STATE_IDLE,
+            controller.gmsState
+        )
+        // A fresh session must be able to take mock mode again after a clean release.
+        val second = MockLocationController(context, manager)
+        try {
+            second.inject(GeoPoint(2.0, 2.0), 5f)
+            val deadline = SystemClock.elapsedRealtime() + 20_000L
+            while (SystemClock.elapsedRealtime() < deadline && second.gmsState != GmsMockLocation.STATE_ENGAGED) {
+                second.inject(GeoPoint(2.0, 2.0), 5f)
+                SystemClock.sleep(500L)
+            }
+            assertEquals("Mock mode should be reusable after release.", GmsMockLocation.STATE_ENGAGED, second.gmsState)
+        } finally {
+            second.stop()
+        }
+    }
+
+    @Test
+    fun pausingRemovesTheProvidersAndResumingRestoresThem() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val launcher = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: error("GeoShift launcher activity was not found.")
+        val activity = instrumentation.startActivitySync(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val prefs = context.getSharedPreferences(MockLocationService.PREFS, Context.MODE_PRIVATE)
+        val service = Intent(context, MockLocationService::class.java)
+        try {
+            instrumentation.runOnMainSync {
+                activity.startForegroundService(
+                    Intent(service).setAction(MockLocationService.ACTION_START)
+                        .putExtra(MockLocationService.EXTRA_LATITUDE, 51.5007)
+                        .putExtra(MockLocationService.EXTRA_LONGITUDE, -0.1246)
+                        .putExtra(MockLocationService.EXTRA_ACCURACY, 5f)
+                )
+            }
+            assertEquals("active", waitForState(prefs, "active", 30_000L))
+            instrumentation.runOnMainSync { activity.startService(Intent(service).setAction(MockLocationService.ACTION_PAUSE)) }
+            assertEquals("Pausing should remove the mock providers.", "paused", waitForState(prefs, "paused", 10_000L))
+            instrumentation.runOnMainSync { activity.startService(Intent(service).setAction(MockLocationService.ACTION_RESUME)) }
+            assertEquals("Resuming should restore them.", "active", waitForState(prefs, "active", 30_000L))
+        } finally {
+            instrumentation.runOnMainSync {
+                activity.startService(Intent(service).setAction(MockLocationService.ACTION_STOP))
+                activity.finish()
+            }
+            waitForState(prefs, "stopped", 10_000L)
+        }
+    }
+
+    @Test
+    fun aShortRouteArrivesAndHoldsTheDestination() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 33) {
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val launcher = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: error("GeoShift launcher activity was not found.")
+        val activity = instrumentation.startActivitySync(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val prefs = context.getSharedPreferences(MockLocationService.PREFS, Context.MODE_PRIVATE)
+        // About 55 m at 100 km/h: arrival lands within a couple of ticks.
+        val route = doubleArrayOf(35.6762, 139.6503, 35.67670, 139.6503)
+        try {
+            instrumentation.runOnMainSync {
+                activity.startForegroundService(
+                    Intent(context, MockLocationService::class.java).setAction(MockLocationService.ACTION_START)
+                        .putExtra(MockLocationService.EXTRA_LATITUDE, route[0])
+                        .putExtra(MockLocationService.EXTRA_LONGITUDE, route[1])
+                        .putExtra(MockLocationService.EXTRA_ACCURACY, 5f)
+                        .putExtra(MockLocationService.EXTRA_ROUTE, route)
+                        .putExtra(MockLocationService.EXTRA_SPEED_KPH, 100.0)
+                )
+            }
+            assertEquals("active", waitForState(prefs, "active", 30_000L))
+            val deadline = SystemClock.elapsedRealtime() + 25_000L
+            while (SystemClock.elapsedRealtime() < deadline && !prefs.getBoolean(MockLocationService.KEY_ARRIVED, false)) {
+                SystemClock.sleep(500L)
+            }
+            assertTrue("The drive should report arrival.", prefs.getBoolean(MockLocationService.KEY_ARRIVED, false))
+            assertEquals(
+                "Distance remaining should be zero on arrival.",
+                0f, prefs.getFloat(MockLocationService.KEY_REMAINING_METERS, -1f), 0.5f
+            )
+            val held = prefs.getString(MockLocationService.KEY_CURRENT_LAT, null)?.toDoubleOrNull()
+                ?: error("No current position was published.")
+            assertEquals("It should hold the destination, not overshoot.", route[2], held, 0.0005)
+            SystemClock.sleep(3_000L)
+            assertEquals(
+                "The held position must not drift after arrival.",
+                held,
+                prefs.getString(MockLocationService.KEY_CURRENT_LAT, null)?.toDoubleOrNull() ?: Double.NaN,
+                0.0001
+            )
+        } finally {
+            instrumentation.runOnMainSync {
+                activity.startService(Intent(context, MockLocationService::class.java).setAction(MockLocationService.ACTION_STOP))
+                activity.finish()
+            }
+            waitForState(prefs, "stopped", 10_000L)
+        }
+    }
+
+    @Test
+    fun invalidCoordinatesAreRejectedWithoutStartingASession() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val prefs = context.getSharedPreferences(MockLocationService.PREFS, Context.MODE_PRIVATE)
+        val launcher = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: error("GeoShift launcher activity was not found.")
+        val activity = instrumentation.startActivitySync(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        try {
+            instrumentation.runOnMainSync {
+                activity.startForegroundService(
+                    Intent(context, MockLocationService::class.java).setAction(MockLocationService.ACTION_START)
+                        .putExtra(MockLocationService.EXTRA_LATITUDE, 91.0)
+                        .putExtra(MockLocationService.EXTRA_LONGITUDE, 0.0)
+                )
+            }
+            assertEquals("Out-of-range coordinates should fail the session, not spoof somewhere else.",
+                "error", waitForState(prefs, "error", 10_000L))
+            assertNotEquals("active", prefs.getString(MockLocationService.KEY_STATE, ""))
+        } finally {
+            instrumentation.runOnMainSync {
+                activity.startService(Intent(context, MockLocationService::class.java).setAction(MockLocationService.ACTION_STOP))
+                activity.finish()
+            }
+        }
     }
 
     private fun wakeDevice(instrumentation: android.app.Instrumentation) {

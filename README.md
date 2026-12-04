@@ -32,7 +32,9 @@ GitHub: [Bhaveek08/AndroidLocationSpoofer](https://github.com/Bhaveek08/AndroidL
 
 **Your real location**
 - The blue marker is the last real, non-mock fix GeoShift verified, with its age shown. An accuracy
-  ring is drawn around it in real metres.
+  ring is drawn around it in real metres. Fixes are sought through Play Services as well as the
+  platform providers, because `gps` alone returns nothing indoors and some devices no longer expose a
+  `network` provider at all.
 - Android stops reporting real fixes while mock providers are registered. To refresh the blue marker
   mid-session, GeoShift offers to remove the providers for a few seconds and then restore them. That
   window is visible to other apps, so it is always confirmed first, and it is restored automatically
@@ -56,8 +58,9 @@ These are platform limits, not missing features:
 - **Mock fixes are flagged as mock by Android.** Any app can check `Location.isMock` and reject them.
 - **GeoShift cannot make every app use the spoofed location.** Apps can place you from Wi-Fi, cell,
   IP address, cached fixes, or their own account history. If an app keeps showing your real area,
-  turn off **Google Location Accuracy** and Wi-Fi/Bluetooth scanning in Android Location settings;
-  GeoShift cannot change or inspect those sources.
+  turn off **Google Location Accuracy** and Wi-Fi/Bluetooth scanning in Android Location settings,
+  then force stop that app so it drops its cached fix; GeoShift cannot change or inspect those
+  sources. Run **Spoof diagnostics** first — it names the broken link.
 - **GeoShift cannot read live real GPS while it is spoofing.** The blue marker is a saved fix, and
   refreshing it requires briefly removing the mock providers.
 - **Route travel is a simulation, not navigation.** It interpolates the planned polyline at a constant
@@ -70,11 +73,28 @@ These are platform limits, not missing features:
 
 ## Which providers are mocked
 
-`gps`, `network`, and — on Android 12 (API 31) and newer — the platform `fused` provider. Apps that
-read location through Google Play Services see the fused provider, so mocking only `gps` and
-`network` leaves them on their own estimate. Each injected fix also carries vertical, speed and
-bearing accuracy plus `elapsedRealtimeNanos`, because consumers discard or down-weight fixes that
-are missing them. A device that refuses one provider does not fail the session; the rest are used.
+Two separate systems, because they are genuinely separate:
+
+- **Android's own providers** — `gps`, `network`, and on Android 12 (API 31) and newer the platform
+  `fused` provider, through `LocationManager`'s test-provider API.
+- **Google Play Services' fused location client** — through its own device-wide mock mode. This is
+  what Google Maps and most apps actually read. It is a different implementation from the platform
+  `fused` provider and it ignores platform test providers completely, so an app can sit on your real
+  location while every Android provider reports the spoof. Mocking only the platform providers is
+  the usual reason a spoof appears to do nothing.
+
+Each injected fix carries vertical, speed and bearing accuracy plus `elapsedRealtimeNanos`, because
+consumers discard or down-weight fixes that are missing them. A device that refuses one provider does
+not fail the session; the rest are used. On a device with no Play Services, the platform providers
+are still mocked and the app says so rather than pretending Google apps will follow.
+
+Play Services mock mode is device-wide, so GeoShift releases it on every stop and again at launch if
+a previous run was killed — otherwise every app on the device would stay pinned to the last mock fix.
+
+**Spoof diagnostics** (More, Spoof diagnostics) checks the whole chain — permission, Location,
+mock-app selection, Play Services availability, mock-mode state — and finishes by reading back the
+fix Play Services would hand Google Maps right now, so it tests the real path rather than GeoShift's
+own bookkeeping.
 
 ## Requirements and setup
 
@@ -92,8 +112,9 @@ JDK 17 or newer and Android SDK Platform 36.
 ```
 
 The JVM unit suite covers coordinate parsing, the OSRM route parser, the saved-places backup codec,
-and the route simulator (segment interpolation, bearing, arrival, antimeridian crossing, speed
-clamping). It runs on every push in CI.
+the route simulator (segment interpolation, bearing, arrival, antimeridian crossing, speed and
+non-finite-clock clamping, WGS84 bounds) and the mock-mode status wording. It runs on every push in
+CI.
 
 The device suite needs a real Android runtime. It loads and taps the native map, injects a coordinate
 through every provider, reads the fixes back and checks the mock flag, asserts the `fused` provider is
@@ -115,8 +136,11 @@ adb shell am instrument -w -r dev.codex.locationlab.test/androidx.test.runner.An
 
 Installing the test APK can reset the selected mock app on some devices, which is why the `appops`
 command above runs after both APKs are installed. Keep the phone awake and unlocked for the map
-tests. In CI, the same eleven tests run on an Android 16 emulator from the workflow's manual run
-options. `am instrument` exits 0 even when tests fail or the app process crashes, so the workflow
+tests. Among them: Play Services accepts mock mode and then serves the mock fix back through the
+client Google Maps reads; stopping releases mock mode so other apps are not left pinned; pause and
+resume round-trip; a short route arrives and holds its destination without drifting; and
+out-of-range coordinates fail the session instead of spoofing somewhere else. In CI, the same
+sixteen tests run on an Android 16 emulator from the workflow's manual run options. `am instrument` exits 0 even when tests fail or the app process crashes, so the workflow
 also requires an OK summary with no failure markers before it counts the run as a pass.
 
 ## Releases

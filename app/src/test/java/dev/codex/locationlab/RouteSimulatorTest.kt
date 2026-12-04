@@ -86,4 +86,30 @@ class RouteSimulatorTest {
         val capped = RouteSimulator(listOf(start, end), 10_000.0)
         assertTrue(capped.fixAt(1.0).point.latitude in start.latitude..end.latitude)
     }
+
+    @Test
+    fun nonFiniteOrNegativeElapsedTimeCannotMoveTheFixOffTheRoute() {
+        val simulator = RouteSimulator(listOf(start, end), tenMetresPerSecond)
+        val atStart = simulator.fixAt(-500.0)
+        assertEquals(start.latitude, atStart.point.latitude, 1e-9)
+        assertEquals(0.0, simulator.totalMeters - atStart.metersRemaining, 1e-6)
+        val nan = simulator.fixAt(Double.NaN)
+        assertTrue("A NaN clock must not produce a NaN coordinate.", nan.point.latitude.isFinite() && nan.point.longitude.isFinite())
+        val huge = simulator.fixAt(Double.MAX_VALUE)
+        assertTrue(huge.arrived)
+        assertEquals(end.latitude, huge.point.latitude, 1e-6)
+    }
+
+    @Test
+    fun everyFixAlongARouteStaysWithinValidWgs84Bounds() {
+        val polar = RouteSimulator(listOf(GeoPoint(89.9, 10.0), GeoPoint(89.99, -170.0)), 50.0)
+        var seconds = 0.0
+        while (seconds <= polar.totalSeconds + 5.0) {
+            val fix = polar.fixAt(seconds)
+            assertTrue("latitude ${fix.point.latitude} out of range", fix.point.latitude in -90.0..90.0)
+            assertTrue("longitude ${fix.point.longitude} out of range", fix.point.longitude in -180.0..180.0)
+            assertTrue("bearing ${fix.bearingDegrees} out of range", fix.bearingDegrees in 0f..360f)
+            seconds += polar.totalSeconds / 10.0 + 1.0
+        }
+    }
 }

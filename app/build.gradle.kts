@@ -59,6 +59,10 @@ kotlin {
 dependencies {
     implementation("org.maplibre.gl:android-sdk:13.7.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Google Maps and most apps read Play Services' fused client, which is a different
+    // implementation from the platform "fused" provider and ignores platform test providers.
+    // Its own mock mode is the only way to reach them.
+    implementation("com.google.android.gms:play-services-location:21.3.0")
     testImplementation("junit:junit:4.13.2")
     // android.jar's org.json is a stub in unit tests; the real implementation lets the route parser
     // and the backup codec be covered on the JVM instead of only on a device.
