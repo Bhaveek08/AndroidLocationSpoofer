@@ -145,7 +145,9 @@ also requires an OK summary with no failure markers before it counts the run as 
 
 ## Releases
 
-Pushing a tag such as `v1.0.0` builds, verifies and publishes an APK to GitHub Releases.
+Pushing a version tag — `v1.1.0` or `1.1.0`, both work — builds, verifies and publishes an APK
+to GitHub Releases. The workflow that runs is the one committed at the tagged commit, so tag
+after the change you want built, not before.
 
 By default that APK is debug-signed, and the key is generated fresh by each CI run, so Android may
 refuse to install it over an older build. To publish with a stable key — which makes updates work —

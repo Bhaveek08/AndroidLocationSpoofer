@@ -3,7 +3,10 @@ name: Android release
 on:
   push:
     tags:
-      - "v*"
+      # Both forms, because nothing tells you at tagging time that the "v" is load-bearing:
+      # a tag the filter misses silently publishes no APK at all.
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+      - "[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
     inputs:
       tag:
