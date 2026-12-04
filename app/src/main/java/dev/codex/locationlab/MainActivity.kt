@@ -219,7 +219,7 @@ class MainActivity : Activity() {
         MapLibre.getInstance(this)
         httpClient = routeClient.newBuilder().addInterceptor { chain ->
                 chain.proceed(chain.request().newBuilder()
-                    .header("User-Agent", "GeoShift/0.9.0 (+https://github.com/Bhaveek08/AndroidLocationSpoofer)")
+                    .header("User-Agent", "GeoShift/${BuildConfig.VERSION_NAME} (+https://github.com/Bhaveek08/AndroidLocationSpoofer)")
                     .build())
             }.build()
         HttpRequestUtil.setOkHttpClient(httpClient)

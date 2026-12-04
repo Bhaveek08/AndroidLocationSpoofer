@@ -16,8 +16,8 @@ android {
         applicationId = "dev.codex.locationlab"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.0.0"
+        versionCode = 15
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -43,6 +43,11 @@ android {
             isShrinkResources = false
             signingConfig = signingConfigs.findByName("release")
         }
+    }
+
+    // The HTTP User-Agent is derived from versionName so it cannot drift out of date.
+    buildFeatures {
+        buildConfig = true
     }
 
     testOptions {
